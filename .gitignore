@@ -1,0 +1,41 @@
+# CMake build directory and generated files
+/build/
+/CMakeFiles/
+/CMakeCache.txt
+/cmake_install.cmake
+/Makefile
+/compile_commands.json
+/Testing/
+
+# Compiled binaries and object files
+*.o
+*.obj
+*.a
+*.so
+*.so.*
+*.dll
+*.dylib
+*.exe
+/NETSPEED
+
+# CMake user-specific presets
+CMakeUserPresets.json
+
+# Debugging and crash output
+core
+core.*
+*.core
+*.log
+
+# Editor and IDE settings
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Temporary and backup files
+*.tmp
+*.bak
+*.orig
+.DS_Store
