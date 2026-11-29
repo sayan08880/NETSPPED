@@ -12,29 +12,29 @@
 #include <QThread>
 #include <QProcess>
 #include <QRegularExpression>
+#include <QTimer>
+#include <QFont>
+#include <QMetaType>
 
 #include <curl/curl.h>
 
 #include <string>
+#include <atomic>
+#include <memory>
+#include <algorithm>
 
 // ======================================
 // CURL HELPERS
 // ======================================
 
 static size_t discardData(
-    void *ptr,
-    size_t size,
-    size_t nmemb,
-    void *userdata
+    void *ptr, size_t size, size_t nmemb, void *userdata
 ) {
     return size * nmemb;
 }
 
 static size_t receiveText(
-    void *ptr,
-    size_t size,
-    size_t nmemb,
-    void *userdata
+    void *ptr, size_t size, size_t nmemb, void *userdata
 ) {
     auto *output = static_cast<std::string *>(userdata);
     output->append(static_cast<char *>(ptr), size * nmemb);
@@ -42,101 +42,159 @@ static size_t receiveText(
 }
 
 // ======================================
-// NETWORK TEST WORKER
+// SPEED TEST WORKER
 // ======================================
 
 class SpeedWorker : public QObject {
 
     Q_OBJECT
 
+public:
+
+    explicit SpeedWorker(bool liveMode)
+    : liveMode(liveMode) {}
+
+    void stop() {
+        stopped.store(true);
+    }
+
 public slots:
 
     void runTest() {
 
-        emit statusChanged("DETECTING INTERNET PROVIDER...");
+        int cycle = 0;
 
-        QString isp = getISP();
-        QString interface = getInterface();
+        do {
 
-        emit statusChanged("TESTING PING AND JITTER...");
+            if (stopped.load())
+                break;
 
-        QString ping = "UNAVAILABLE";
-        QString jitter = "UNAVAILABLE";
+            cycle++;
 
-        QProcess process;
+            emit statusChanged("DETECTING NETWORK INFORMATION...");
 
-        process.start(
-            "ping",
-            QStringList() << "-n" << "-c" << "5"
-            << "-W" << "2" << "1.1.1.1"
-        );
+            QString isp = getISP();
+            QString interface = getInterface();
 
-        process.waitForFinished(15000);
+            if (stopped.load())
+                break;
 
-        QString pingOutput = process.readAllStandardOutput();
+            emit statusChanged("TESTING PING AND JITTER...");
 
-        QRegularExpression regex(
-            R"(= ([0-9.]+)/([0-9.]+)/([0-9.]+)/([0-9.]+) ms)"
-        );
+            QString ping = "UNAVAILABLE";
+            QString jitter = "UNAVAILABLE";
 
-        auto match = regex.match(pingOutput);
+            QProcess process;
 
-        if (match.hasMatch()) {
+            process.start(
+                "ping",
+                QStringList() << "-n" << "-c" << "5"
+                << "-W" << "2" << "1.1.1.1"
+            );
 
-            ping = match.captured(2) + " MS";
-            jitter = match.captured(4) + " MS";
-        }
+            process.waitForFinished(15000);
 
-        emit statusChanged("TESTING DOWNLOAD SPEED...");
+            QString pingOutput =
+            process.readAllStandardOutput();
 
-        double download = testSpeed(
-            "https://speed.cloudflare.com/__down?bytes=25000000",
-            false
-        );
+            QRegularExpression regex(
+                R"(= ([0-9.]+)/([0-9.]+)/([0-9.]+)/([0-9.]+) ms)"
+            );
 
-        emit statusChanged("TESTING UPLOAD SPEED...");
+            auto match = regex.match(pingOutput);
 
-        double upload = testSpeed(
-            "https://speed.cloudflare.com/__up",
-            true
-        );
+            if (match.hasMatch()) {
+                ping = match.captured(2) + " MS";
+                jitter = match.captured(4) + " MS";
+            }
 
-        QString downText = download >= 0
+            if (stopped.load())
+                break;
+
+            emit statusChanged("TESTING DOWNLOAD SPEED...");
+
+            const char *downloadUrl =
+                liveMode
+                ? "https://speed.cloudflare.com/__down?bytes=5000000"
+                : "https://speed.cloudflare.com/__down?bytes=25000000";
+
+            double download = testSpeed(
+                downloadUrl,
+                false
+            );
+
+            if (stopped.load())
+                break;
+
+            emit statusChanged("TESTING UPLOAD SPEED...");
+
+            double upload = testUpload(
+                liveMode ? 2000000 : 10000000
+            );
+
+            QString downText =
+            download >= 0
             ? QString::number(download, 'f', 2) + " MBPS"
             : "TEST FAILED";
 
-            QString upText = upload >= 0
+            QString upText =
+            upload >= 0
             ? QString::number(upload, 'f', 2) + " MBPS"
             : "TEST FAILED";
 
-            emit testCompleted(
+            emit testUpdated(
                 downText,
                 upText,
                 ping,
                 jitter,
-                isp,
-                interface
+                isp.toUpper(),
+                             interface.toUpper(),
+                             cycle
             );
+
+            if (!liveMode)
+                break;
+
+            emit statusChanged(
+                "LIVE TEST RUNNING - CYCLE " +
+                QString::number(cycle)
+            );
+
+            // Wait between live cycles, but allow stop requests.
+            for (int i = 0; i < 20; i++) {
+
+                if (stopped.load())
+                    break;
+
+                QThread::msleep(100);
+            }
+
+        } while (liveMode && !stopped.load());
+
+        emit workerFinished();
     }
 
 signals:
 
     void statusChanged(QString message);
 
-    void testCompleted(
+    void testUpdated(
         QString download,
         QString upload,
         QString ping,
         QString jitter,
         QString isp,
-        QString interface
+        QString interface,
+        int cycle
     );
+
+    void workerFinished();
 
 private:
 
-    // ======================================
-    // INTERNET PROVIDER
-    // ======================================
+    bool liveMode;
+
+    std::atomic<bool> stopped{false};
 
     QString getISP() {
 
@@ -176,14 +234,8 @@ private:
         if (result != CURLE_OK || response.empty())
             return "UNKNOWN";
 
-        return QString::fromStdString(response)
-        .trimmed()
-        .toUpper();
+        return QString::fromStdString(response).trimmed();
     }
-
-    // ======================================
-    // NETWORK INTERFACE
-    // ======================================
 
     QString getInterface() {
 
@@ -203,14 +255,10 @@ private:
         auto match = regex.match(output);
 
         if (match.hasMatch())
-            return match.captured(1).toUpper();
+            return match.captured(1);
 
         return "UNKNOWN";
     }
-
-    // ======================================
-    // SPEED TEST
-    // ======================================
 
     double testSpeed(const char *url, bool upload) {
 
@@ -218,8 +266,6 @@ private:
 
         if (!curl)
             return -1;
-
-        char *buffer = nullptr;
 
         curl_easy_setopt(curl, CURLOPT_URL, url);
 
@@ -230,31 +276,10 @@ private:
         );
 
         curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
-        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 15L);
-        curl_easy_setopt(curl, CURLOPT_TIMEOUT, 120L);
+        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
+        curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L);
         curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
         curl_easy_setopt(curl, CURLOPT_USERAGENT, "NETSPEED/1.0");
-
-        if (upload) {
-
-            const long uploadSize = 10000000;
-
-            buffer = new char[uploadSize]();
-
-            curl_easy_setopt(curl, CURLOPT_POST, 1L);
-
-            curl_easy_setopt(
-                curl,
-                CURLOPT_POSTFIELDS,
-                buffer
-            );
-
-            curl_easy_setopt(
-                curl,
-                CURLOPT_POSTFIELDSIZE_LARGE,
-                (curl_off_t)uploadSize
-            );
-        }
 
         CURLcode result = curl_easy_perform(curl);
 
@@ -276,8 +301,7 @@ private:
 
                 curl_easy_getinfo(
                     curl,
-                    upload ? CURLINFO_SPEED_UPLOAD_T
-                    : CURLINFO_SPEED_DOWNLOAD_T,
+                    CURLINFO_SPEED_DOWNLOAD_T,
                     &bytesPerSecond
                 );
 
@@ -285,7 +309,74 @@ private:
             }
         }
 
-        delete[] buffer;
+        curl_easy_cleanup(curl);
+
+        return speed;
+    }
+
+    double testUpload(long uploadSize) {
+
+        CURL *curl = curl_easy_init();
+
+        if (!curl)
+            return -1;
+
+        std::unique_ptr<char[]> buffer(
+            new char[uploadSize]()
+        );
+
+        curl_easy_setopt(
+            curl,
+            CURLOPT_URL,
+            "https://speed.cloudflare.com/__up"
+        );
+
+        curl_easy_setopt(curl, CURLOPT_POST, 1L);
+
+        curl_easy_setopt(
+            curl,
+            CURLOPT_POSTFIELDS,
+            buffer.get()
+        );
+
+        curl_easy_setopt(
+            curl,
+            CURLOPT_POSTFIELDSIZE_LARGE,
+            (curl_off_t)uploadSize
+        );
+
+        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
+        curl_easy_setopt(curl, CURLOPT_TIMEOUT, 60L);
+        curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+        curl_easy_setopt(curl, CURLOPT_USERAGENT, "NETSPEED/1.0");
+
+        CURLcode result = curl_easy_perform(curl);
+
+        double speed = -1;
+
+        if (result == CURLE_OK) {
+
+            long status = 0;
+
+            curl_easy_getinfo(
+                curl,
+                CURLINFO_RESPONSE_CODE,
+                &status
+            );
+
+            if (status >= 200 && status < 300) {
+
+                curl_off_t bytesPerSecond = 0;
+
+                curl_easy_getinfo(
+                    curl,
+                    CURLINFO_SPEED_UPLOAD_T,
+                    &bytesPerSecond
+                );
+
+                speed = bytesPerSecond * 8.0 / 1000000.0;
+            }
+        }
 
         curl_easy_cleanup(curl);
 
@@ -307,8 +398,8 @@ public:
 
         setWindowTitle("NETSPEED - INTERNET SPEED TEST");
 
-        setMinimumSize(760, 580);
-        resize(900, 680);
+        setMinimumSize(760, 620);
+        resize(900, 700);
 
         QWidget *central = new QWidget;
         setCentralWidget(central);
@@ -324,11 +415,9 @@ public:
         QVBoxLayout *mainLayout = new QVBoxLayout(central);
 
         mainLayout->setContentsMargins(35, 30, 35, 30);
-        mainLayout->setSpacing(22);
+        mainLayout->setSpacing(18);
 
-        // ======================================
         // HEADER
-        // ======================================
 
         QHBoxLayout *header = new QHBoxLayout;
 
@@ -354,11 +443,11 @@ public:
 
         mainLayout->addLayout(header);
 
-        // ======================================
         // STATUS
-        // ======================================
 
-        statusLabel = new QLabel("READY TO TEST YOUR CONNECTION");
+        statusLabel = new QLabel(
+            "READY TO TEST YOUR CONNECTION"
+        );
 
         statusLabel->setAlignment(Qt::AlignCenter);
 
@@ -369,9 +458,7 @@ public:
 
         mainLayout->addWidget(statusLabel);
 
-        // ======================================
         // SPEED CARDS
-        // ======================================
 
         QGridLayout *speedLayout = new QGridLayout;
 
@@ -380,26 +467,19 @@ public:
         downloadValue = new QLabel("--");
         uploadValue = new QLabel("--");
 
-        QWidget *downloadCard = createCard(
-            "DOWNLOAD",
-            downloadValue,
-            "#32A7FF"
+        speedLayout->addWidget(
+            createCard("DOWNLOAD", downloadValue, "#32A7FF"),
+                               0, 0
         );
 
-        QWidget *uploadCard = createCard(
-            "UPLOAD",
-            uploadValue,
-            "#A78BFA"
+        speedLayout->addWidget(
+            createCard("UPLOAD", uploadValue, "#A78BFA"),
+                               0, 1
         );
-
-        speedLayout->addWidget(downloadCard, 0, 0);
-        speedLayout->addWidget(uploadCard, 0, 1);
 
         mainLayout->addLayout(speedLayout);
 
-        // ======================================
         // PING AND JITTER
-        // ======================================
 
         QGridLayout *details = new QGridLayout;
 
@@ -407,26 +487,28 @@ public:
         jitterValue = new QLabel("--");
 
         details->addWidget(
-            createSmallCard("PING", pingValue), 0, 0
+            createSmallCard("PING", pingValue),
+                           0, 0
         );
 
         details->addWidget(
-            createSmallCard("JITTER", jitterValue), 0, 1
+            createSmallCard("JITTER", jitterValue),
+                           0, 1
         );
 
         mainLayout->addLayout(details);
 
-        // ======================================
         // NETWORK INFORMATION
-        // ======================================
 
         QFrame *networkCard = new QFrame;
 
         networkCard->setStyleSheet(cardStyle());
 
-        QVBoxLayout *networkLayout = new QVBoxLayout(networkCard);
+        QVBoxLayout *networkLayout =
+        new QVBoxLayout(networkCard);
 
-        QLabel *networkTitle = new QLabel("NETWORK INFORMATION");
+        QLabel *networkTitle =
+        new QLabel("NETWORK INFORMATION");
 
         networkTitle->setStyleSheet(
             "font-size: 12px;"
@@ -449,9 +531,7 @@ public:
 
         mainLayout->addWidget(networkCard);
 
-        // ======================================
-        // PROGRESS BAR
-        // ======================================
+        // PROGRESS
 
         progress = new QProgressBar;
 
@@ -474,43 +554,25 @@ public:
 
         mainLayout->addWidget(progress);
 
-        // ======================================
-        // START BUTTON
-        // ======================================
+        // BUTTONS
 
-        startButton = new QPushButton("START SPEED TEST");
+        QHBoxLayout *buttonLayout = new QHBoxLayout;
 
-        startButton->setCursor(Qt::PointingHandCursor);
+        testButton = new QPushButton("TEST SPEED");
 
-        startButton->setMinimumHeight(55);
+        liveButton = new QPushButton("LIVE TEST");
 
-        startButton->setStyleSheet(
-            "QPushButton {"
-            "background: qlineargradient("
-            "x1:0, y1:0, x2:1, y2:0,"
-            "stop:0 #3867F5, stop:1 #8855E8);"
-            "border: none;"
-            "border-radius: 14px;"
-            "font-size: 15px;"
-            "font-weight: bold;"
-            "color: white;"
-            "}"
-            "QPushButton:hover {"
-            "background: #527DFF;"
-            "}"
-            "QPushButton:disabled {"
-            "background: #30394D;"
-            "color: #8A94A8;"
-            "}"
-        );
+        styleButton(testButton, "#3867F5");
+        styleButton(liveButton, "#8855E8");
 
-        mainLayout->addWidget(startButton);
+        buttonLayout->addWidget(testButton);
+        buttonLayout->addWidget(liveButton);
+
+        mainLayout->addLayout(buttonLayout);
 
         mainLayout->addStretch();
 
-        // ======================================
         // FOOTER
-        // ======================================
 
         QLabel *footer = new QLabel(
             "SAYAN MAHALANABISH"
@@ -525,12 +587,41 @@ public:
 
         mainLayout->addWidget(footer);
 
+        // CONNECTIONS
+
         connect(
-            startButton,
+            testButton,
             &QPushButton::clicked,
             this,
-            &MainWindow::startTest
+            [this]() {
+                startTest(false);
+            }
         );
+
+        connect(
+            liveButton,
+            &QPushButton::clicked,
+            this,
+            [this]() {
+
+                if (running && liveMode) {
+                    stopTest();
+                } else {
+                    startTest(true);
+                }
+            }
+        );
+    }
+
+    ~MainWindow() override {
+
+        if (worker)
+            worker->stop();
+
+        if (thread) {
+            thread->quit();
+            thread->wait();
+        }
     }
 
 private:
@@ -543,14 +634,16 @@ private:
     QLabel *interfaceValue;
     QLabel *statusLabel;
 
-    QPushButton *startButton;
+    QPushButton *testButton;
+    QPushButton *liveButton;
+
     QProgressBar *progress;
 
     QThread *thread = nullptr;
+    SpeedWorker *worker = nullptr;
 
-    // ======================================
-    // CARD STYLE
-    // ======================================
+    bool running = false;
+    bool liveMode = false;
 
     QString cardStyle() {
 
@@ -562,9 +655,32 @@ private:
         "}";
     }
 
-    // ======================================
-    // SPEED CARD
-    // ======================================
+    void styleButton(
+        QPushButton *button,
+        const QString &color
+    ) {
+
+        button->setCursor(Qt::PointingHandCursor);
+        button->setMinimumHeight(55);
+
+        button->setStyleSheet(
+            "QPushButton {"
+            "background: " + color + ";"
+            "border: none;"
+            "border-radius: 14px;"
+            "font-size: 14px;"
+            "font-weight: bold;"
+            "color: white;"
+            "}"
+            "QPushButton:hover {"
+            "background: #527DFF;"
+            "}"
+            "QPushButton:disabled {"
+            "background: #30394D;"
+            "color: #8A94A8;"
+            "}"
+        );
+    }
 
     QWidget *createCard(
         QString title,
@@ -580,7 +696,7 @@ private:
 
         layout->setContentsMargins(22, 24, 22, 24);
 
-        QLabel *heading = new QLabel(title.toUpper());
+        QLabel *heading = new QLabel(title);
 
         heading->setStyleSheet(
             "color: #94A3B8;"
@@ -612,10 +728,6 @@ private:
         return card;
     }
 
-    // ======================================
-    // PING AND JITTER CARD
-    // ======================================
-
     QWidget *createSmallCard(
         QString title,
         QLabel *value
@@ -629,7 +741,7 @@ private:
 
         layout->setContentsMargins(20, 18, 20, 18);
 
-        QLabel *heading = new QLabel(title.toUpper());
+        QLabel *heading = new QLabel(title);
 
         heading->setStyleSheet(
             "color: #94A3B8;"
@@ -649,10 +761,6 @@ private:
         return card;
     }
 
-    // ======================================
-    // NETWORK INFORMATION ROW
-    // ======================================
-
     QWidget *makeInfoRow(
         QString title,
         QLabel *value
@@ -664,7 +772,7 @@ private:
 
         layout->setContentsMargins(0, 5, 0, 5);
 
-        QLabel *label = new QLabel(title.toUpper());
+        QLabel *label = new QLabel(title);
 
         label->setStyleSheet(
             "color: #8290A8;"
@@ -684,33 +792,41 @@ private:
         return row;
     }
 
-private slots:
+    void startTest(bool live) {
 
-    // ======================================
-    // START SPEED TEST
-    // ======================================
-
-    void startTest() {
-
-        if (thread && thread->isRunning())
+        if (running)
             return;
+
+        running = true;
+        liveMode = live;
 
         downloadValue->setText("--");
         uploadValue->setText("--");
         pingValue->setText("--");
         jitterValue->setText("--");
 
-        ispValue->setText("DETECTING...");
-        interfaceValue->setText("DETECTING...");
+        testButton->setEnabled(false);
 
-        startButton->setEnabled(false);
-        startButton->setText("TESTING...");
+        liveButton->setText(
+            live ? "STOP LIVE TEST" : "LIVE TEST"
+        );
+
+        liveButton->setEnabled(live || !running);
+
+        if (!live)
+            liveButton->setEnabled(false);
 
         progress->show();
 
+        statusLabel->setText(
+            live
+            ? "STARTING LIVE TEST..."
+            : "STARTING SPEED TEST..."
+        );
+
         thread = new QThread(this);
 
-        SpeedWorker *worker = new SpeedWorker();
+        worker = new SpeedWorker(live);
 
         worker->moveToThread(thread);
 
@@ -724,13 +840,15 @@ private slots:
         connect(
             worker,
             &SpeedWorker::statusChanged,
-            statusLabel,
-            &QLabel::setText
+            this,
+            [this](const QString &message) {
+                statusLabel->setText(message);
+            }
         );
 
         connect(
             worker,
-            &SpeedWorker::testCompleted,
+            &SpeedWorker::testUpdated,
             this,
             [this](
                 QString down,
@@ -738,25 +856,30 @@ private slots:
                 QString ping,
                 QString jitter,
                 QString isp,
-                QString interface
+                QString interface,
+                int cycle
             ) {
 
-                downloadValue->setText(down.toUpper());
-                uploadValue->setText(up.toUpper());
+                downloadValue->setText(down);
+                uploadValue->setText(up);
+                pingValue->setText(ping);
+                jitterValue->setText(jitter);
 
-                pingValue->setText(ping.toUpper());
-                jitterValue->setText(jitter.toUpper());
+                ispValue->setText(isp);
+                interfaceValue->setText(interface);
 
-                ispValue->setText(isp.toUpper());
-                interfaceValue->setText(interface.toUpper());
-
-                statusLabel->setText("SPEED TEST COMPLETED");
+                statusLabel->setText(
+                    liveMode
+                    ? "LIVE TEST - CYCLE " +
+                    QString::number(cycle)
+                    : "SPEED TEST COMPLETED"
+                );
             }
         );
 
         connect(
             worker,
-            &SpeedWorker::testCompleted,
+            &SpeedWorker::workerFinished,
             thread,
             &QThread::quit
         );
@@ -776,8 +899,19 @@ private slots:
 
                 progress->hide();
 
-                startButton->setEnabled(true);
-                startButton->setText("TEST AGAIN");
+                running = false;
+
+                testButton->setEnabled(true);
+                liveButton->setEnabled(true);
+
+                liveButton->setText("LIVE TEST");
+
+                if (liveMode)
+                    statusLabel->setText("LIVE TEST STOPPED");
+                else
+                    statusLabel->setText("SPEED TEST COMPLETED");
+
+                worker = nullptr;
 
                 thread->deleteLater();
                 thread = nullptr;
@@ -786,7 +920,21 @@ private slots:
 
         thread->start();
     }
+
+    void stopTest() {
+
+        if (!running || !worker)
+            return;
+
+        statusLabel->setText("STOPPING LIVE TEST...");
+
+        liveButton->setEnabled(false);
+
+        worker->stop();
+    }
 };
+
+#include "main.moc"
 
 // ======================================
 // MAIN
@@ -808,5 +956,3 @@ int main(int argc, char *argv[]) {
 
     return result;
 }
-
-#include "main.moc"
